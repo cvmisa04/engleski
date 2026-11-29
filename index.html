@@ -868,25 +868,27 @@ async function aiJSON(system,contents){
 /* ---------- recording (WAV 16 kHz) with automatic end of speech ---------- */
 let AC=null; const RECX={stop:null,cancel:null};
 function acGet(){ const A=window.AudioContext||window.webkitAudioContext; if(!A) return null; if(!AC||AC.state==="closed") AC=new A(); return AC; }
-function unlockAudio(){ try{ const c=acGet(); if(c&&c.state==="suspended") c.resume().catch(()=>{}); }catch(e){}
-  try{ if(hasTTS&&!unlockAudio.done){ const u=new SpeechSynthesisUtterance(" "); u.volume=0; speechSynthesis.speak(u); unlockAudio.done=true; } }catch(e){} }
+/* After recording, give the speaker back: outside a conversation close the AudioContext completely
+   (on iPhone an open one can keep speech on the quiet earpiece); in a conversation keep it for auto-listen. */
+function releaseAudio(){ setAudioSession("playback"); try{ if(AC){ if(CV) AC.suspend(); else { AC.close(); AC=null; } } }catch(e){ AC=null; } }
+function unlockAudio(){ primeTTS(); try{ const c=acGet(); if(c&&c.state==="suspended") c.resume().catch(()=>{}); }catch(e){} }
 async function recordWav(o){ o=o||{};
   const ctx=acGet(); if(!ctx||!canRecord()) throw "unsupported";
-  if(hasTTS) speechSynthesis.cancel();
+  stopTTS(); setAudioSession("play-and-record");
   const resumeP=ctx.state==="running"?Promise.resolve():ctx.resume().catch(()=>{});
   let stream;
   try{ stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true,channelCount:1}}); }
-  catch(e){ const n=e&&e.name; if(n==="NotAllowedError"||n==="SecurityError"){ micState="denied"; throw "not-allowed"; } throw n==="NotFoundError"?"audio-capture":"start-failed"; }
+  catch(e){ setAudioSession("playback"); const n=e&&e.name; if(n==="NotAllowedError"||n==="SecurityError"){ micState="denied"; throw "not-allowed"; } throw n==="NotFoundError"?"audio-capture":"start-failed"; }
   micState="ok";
   await Promise.race([resumeP,new Promise(r=>setTimeout(r,900))]);
-  if(ctx.state!=="running"){ stream.getTracks().forEach(tr=>{ try{ tr.stop(); }catch(e){} }); throw "needs-tap"; }
+  if(ctx.state!=="running"){ stream.getTracks().forEach(tr=>{ try{ tr.stop(); }catch(e){} }); setAudioSession("playback"); throw "needs-tap"; }
   return await new Promise(resolve=>{
     const src=ctx.createMediaStreamSource(stream), proc=ctx.createScriptProcessor(4096,1,1), mute=ctx.createGain(); mute.gain.value=0;
     const chunks=[], sr=ctx.sampleRate, maxMs=o.maxMs||15000, silMs=o.silenceMs||1400, noSp=o.noSpeechMs||7000;
     let t=0, speech=false, quiet=0, loud=0, noise=0, nN=0, peak=0, done=false, cancelled=false;
     const finish=(manual)=>{ if(done) return; done=true; RECX.stop=null; RECX.cancel=null;
       try{ proc.disconnect(); src.disconnect(); mute.disconnect(); }catch(e){} stream.getTracks().forEach(tr=>{ try{ tr.stop(); }catch(e){} });
-      try{ ctx.suspend(); }catch(e){} o.onLevel&&o.onLevel(0);
+      releaseAudio(); o.onLevel&&o.onLevel(0);
       if(manual&&!speech&&peak>0.02) speech=true; if(cancelled) speech=false;
       resolve({speech,ms:t,b64:speech?encodeWav(chunks,sr):""}); };
     RECX.stop=()=>finish(true); RECX.cancel=()=>{ cancelled=true; finish(true); };
@@ -1058,16 +1060,8 @@ const VOICE_F=/(Samantha|Karen|Moira|Tessa|Martha|Catherine|Nicky|Serena|Kate|Su
 const VOICE_M=/(Daniel|Aaron|Arthur|Gordon|Fred|Rishi|Alex|Tom|Oliver|Guy|David|Mark|Ryan|Thomas|Evan|Nathan|Reed|Male|Google UK English Male)/i;
 const VOICE_ODD=/(Novelty|Bad News|Bells|Bubbles|Cellos|Jester|Organ|Trinoids|Whisper|Zarvox|Albert|Bahh|Boing|Superstar|Wobble|Junior|Ralph|Grandma|Grandpa|Kathy|Princess|Hysterical|Deranged|Good News|Pipe)/i;
 function voiceFor(g){ if(!hasTTS) return null; const vs=speechSynthesis.getVoices().filter(v=>/^en[-_](US|GB|AU|IE|CA)/i.test(v.lang)&&!VOICE_ODD.test(v.name)); const re=g==="f"?VOICE_F:VOICE_M; return vs.find(v=>/en[-_]US/i.test(v.lang)&&re.test(v.name))||vs.find(v=>re.test(v.name))||null; }
-function speakAs(c,text,slow,on){ on=on||{};
-  if(!hasTTS){ on.end&&on.end(); return; }
-  try{ speechSynthesis.cancel(); const u=new SpeechSynthesisUtterance(text); const gv=voiceFor(c.g), v=gv||voice;
-    if(v){ u.voice=v; u.lang=v.lang; } else u.lang="en-US";
-    u.rate=slow?0.7:Math.min(1.05,state.rate||0.9); u.pitch=gv?1:(c.g==="f"?1.18:0.82);
-    let ended=false, started=false; const st=()=>{ if(!started){ started=true; on.start&&on.start(); } };
-    const fin=()=>{ if(ended) return; ended=true; clearTimeout(tt); on.end&&on.end(); };
-    const tt=setTimeout(fin,2500+text.length*(slow?120:85));
-    u.onstart=st; u.onend=fin; u.onerror=fin; speechSynthesis.speak(u); setTimeout(()=>{ if(!ended) st(); },300);
-  }catch(e){ on.end&&on.end(); } }
+function speakAs(c,text,slow,on){ const gv=voiceFor(c.g);
+  ttsSpeak(text,slow,on,{voice:gv||voice,rate:slow?0.7:Math.min(1.05,state.rate||0.9),pitch:gv?1:(c.g==="f"?1.18:0.82)}); }
 
 /* ---------- conversation ---------- */
 let CV=null;
@@ -1120,12 +1114,12 @@ async function convAsk(input){ const c=CV; if(!c) return;
   if(c.av) c.av.mood(input!=null&&c.lines[c.lines.length-2]&&!c.lines[c.lines.length-2].fix?"happy":clean(d.mood));
   convSpeak(reply,false,true);
 }
-function convSpeak(text,slow,thenListen){ const c=CV; if(!c) return; c.phase="speaking"; updConv();
-  speakAs(c.ch,text,slow,{start:()=>{ if(CV===c&&c.av) c.av.talk(true); },end:()=>{ if(CV!==c) return; if(c.av) c.av.talk(false); if(c.phase==="speaking"){ c.phase="idle"; updConv();
-    if(thenListen&&c.auto&&!c.typing&&!c.goal&&micEngine()!=="none") setTimeout(()=>{ if(CV===c&&c.phase==="idle"&&!c.busy) convListen(); },400); } }}); }
+function convSpeak(text,slow,thenListen){ const c=CV; if(!c) return; const tok=c.sayTok=(c.sayTok||0)+1; c.phase="speaking"; updConv();
+  speakAs(c.ch,text,slow,{start:()=>{ if(CV===c&&c.sayTok===tok&&c.av) c.av.talk(true); },end:(why)=>{ if(CV!==c||c.sayTok!==tok) return; if(c.av) c.av.talk(false); if(c.phase==="speaking"){ c.phase="idle"; updConv();
+    if(why==="done"&&thenListen&&c.auto&&!c.typing&&!c.goal&&micEngine()!=="none") setTimeout(()=>{ if(CV===c&&c.phase==="idle"&&!c.busy) convListen(); },400); } }}); }
 async function convListen(){ const c=CV; if(!c||c.busy) return;
   if(c.phase==="listening"){ stopListening(); return; }
-  if(hasTTS) speechSynthesis.cancel(); if(c.av) c.av.talk(false);
+  stopTTS(); if(c.av) c.av.talk(false);
   const eng=micEngine(); if(eng==="none"){ c.typing=true; c.err=micErr(micState==="denied"?"not-allowed":"unsupported"); updConv(); return; }
   c.phase="listening"; c.err=""; c.interim=""; updConv();
   try{
@@ -1140,8 +1134,8 @@ async function convListen(){ const c=CV; if(!c||c.busy) return;
     }
   }catch(e){ if(CV!==c) return; c.phase="idle"; c.interim=""; c.err=e==="needs-tap"?"":micErr(e); if(micState==="denied") c.typing=true; updConv(); }
 }
-function convSend(){ const c=CV; const ta=document.getElementById("cvtext"); if(!c||!ta||c.busy) return; const t=ta.value.trim(); if(!t) return; ta.value=""; if(hasTTS) speechSynthesis.cancel(); convAsk({text:t}); }
-function finishConv(){ const c=CV; if(!c) return; cancelListening(); if(hasTTS) speechSynthesis.cancel(); CV=null; render();
+function convSend(){ const c=CV; const ta=document.getElementById("cvtext"); if(!c||!ta||c.busy) return; const t=ta.value.trim(); if(!t) return; ta.value=""; stopTTS(); convAsk({text:t}); }
+function finishConv(){ const c=CV; if(!c) return; cancelListening(); stopTTS(); CV=null; render();
   if(c.turns>0) sheet(c.goal?"Cilj ispunjen!":"Razgovor završen",c.turns+" "+plural(c.turns,"odgovor","odgovora","odgovora")+(c.fixes?" · "+c.fixes+" "+plural(c.fixes,"ispravka","ispravke","ispravki")+" (sačuvane su u Napretku, pod „Poslednje greške“)":" · bez grešaka")+".",[["U redu",null],["Ponovo",()=>startConv(c.s.id)]]); }
 function renderConv(){ const c=CV, ch=c.ch;
   c.av=makeAvatar(ch);
@@ -1391,7 +1385,38 @@ function sheet(title,text,buttons){ const ov=h("div",{class:"sheet",role:"dialog
 let voice=null; const hasTTS=("speechSynthesis" in window);
 function pickVoice(){ if(!hasTTS) return; const vs=speechSynthesis.getVoices().filter(v=>/^en[-_]/i.test(v.lang)); voice=vs.find(v=>/en[-_]US/i.test(v.lang)&&/(Samantha|Google|Natural|Aria|Jenny|Ava|Allison|Siri)/i.test(v.name))||vs.find(v=>/en[-_]US/i.test(v.lang))||vs.find(v=>/en[-_]GB/i.test(v.lang))||vs[0]||null; }
 if(hasTTS){ pickVoice(); try{ speechSynthesis.onvoiceschanged=pickVoice; }catch(e){} }
-function say(t,slow,onend){ if(!hasTTS){ onend&&onend(); return; } try{ speechSynthesis.cancel(); const u=new SpeechSynthesisUtterance(t); u.lang=voice?voice.lang:"en-US"; if(voice) u.voice=voice; u.rate=slow?0.6:state.rate; if(onend){ u.onend=onend; u.onerror=onend; } speechSynthesis.speak(u); }catch(e){ onend&&onend(); } }
+/* iPhone speech fixes: the first speech must start inside a tap, speak() right after cancel() can be dropped,
+   a chosen voice can stay silent, and onend sometimes never fires. ttsSpeak() handles all of these. */
+let ttsOk=false, ttsWarned=false, ttsCur=null, ttsLast=null;
+function setAudioSession(t){ try{ if(navigator.audioSession&&navigator.audioSession.type!==t) navigator.audioSession.type=t; }catch(e){} }
+function primeTTS(){ if(RECX.stop) return; setAudioSession("playback"); if(!hasTTS||ttsOk) return;
+  try{ if(speechSynthesis.speaking||speechSynthesis.pending) return; const u=new SpeechSynthesisUtterance(" "); u.volume=0; u.lang="en-US"; u.onstart=()=>{ ttsOk=true; }; window.__ttsP=u; speechSynthesis.speak(u); }catch(e){} }
+["touchend","click","keydown"].forEach(ev=>document.addEventListener(ev,primeTTS,{capture:true,passive:true}));
+function ttsWarn(){ if(ttsWarned) return; ttsWarned=true; const last=ttsLast;
+  sheet("Ne čuje se zvuk?",(IS_IOS?"Proveri prekidač za tihi režim na boku iPhone-a (ne sme da se vidi narandžasto) i pojačaj zvuk dugmetom sa strane. ":"Pojačaj zvuk na uređaju. ")+"Zatim dodirni „Pusti ponovo“.",[["Pusti ponovo",()=>{ if(last) ttsSpeak(last.text,last.slow,last.on,last.opt); }],["Zatvori",null]]); }
+let ttsActive=null;
+function ttsSpeak(text,slow,on,opt){ on=on||{}; opt=opt||{};
+  if(ttsActive) ttsActive.fin("superseded");
+  if(!hasTTS||!text){ on.end&&on.end("none"); return; }
+  ttsLast={text,slow,on,opt}; setAudioSession("playback");
+  const v=opt.voice!==undefined?opt.voice:voice, rate=opt.rate||(slow?0.6:state.rate||0.9), pitch=opt.pitch||1;
+  let started=false, done=false, retried=false, wd=null, endT=null;
+  const me={fin:(why)=>{ if(done) return; done=true; clearTimeout(wd); clearTimeout(endT); if(ttsActive===me) ttsActive=null; if(why!=="stopped") on.end&&on.end(why); }};
+  ttsActive=me; const fin=me.fin;
+  const make=withVoice=>{ const u=new SpeechSynthesisUtterance(text); if(withVoice&&v){ u.voice=v; u.lang=v.lang; } else u.lang="en-US"; u.rate=rate; u.pitch=pitch;
+    u.onstart=()=>{ if(done||ttsCur!==u) return; started=true; ttsOk=true; clearTimeout(wd); on.start&&on.start(); endT=setTimeout(()=>fin("done"),3000+text.length*90/rate); };
+    u.onend=()=>{ if(ttsCur===u) fin("done"); };
+    u.onerror=e=>{ if(ttsCur!==u||done) return; const c=e&&e.error; if(!started&&c!=="interrupted"&&c!=="canceled"){ if(!retried){ retry(); return; } ttsWarn(); } fin("done"); };
+    return u; };
+  const go=u=>{ if(done) return; ttsCur=u; try{ if(speechSynthesis.paused) speechSynthesis.resume(); speechSynthesis.speak(u); }catch(e){ fin("done"); return; }
+    wd=setTimeout(()=>{ if(started||done) return; if(!retried) retry(); else { ttsWarn(); fin("done"); } },2500); };
+  const retry=()=>{ retried=true; clearTimeout(wd); ttsCur=null; try{ speechSynthesis.cancel(); }catch(e){} setTimeout(()=>go(make(false)),80); };
+  const u=make(true); let busy=false;
+  try{ busy=speechSynthesis.speaking||speechSynthesis.pending; if(busy){ ttsCur=null; speechSynthesis.cancel(); } }catch(e){}
+  if(busy) setTimeout(()=>go(u),90); else go(u);
+}
+function stopTTS(){ if(ttsActive) ttsActive.fin("stopped"); ttsCur=null; try{ if(hasTTS&&(speechSynthesis.speaking||speechSynthesis.pending)) speechSynthesis.cancel(); }catch(e){} }
+function say(t,slow,onend){ ttsSpeak(t,slow,{end:onend}); }
 function spkBtn(text,label,opts={}){ return h("button",{class:"spk"+(opts.huge?" huge":""),type:"button","aria-label":"Pusti izgovor"+(opts.slow?" sporo":""),onclick:(e)=>{ e.stopPropagation(); say(text,opts.slow); }},svg(IC.spk),label||null); }
 function sayRow(text){ return h("div",{class:"say"},spkBtn(text,"Slušaj"),spkBtn(text,"Sporo",{slow:true})); }
 
@@ -1404,7 +1429,7 @@ function stopRec(){ try{ curRec&&curRec.stop(); }catch(e){} }
 function recognize(onRes,onErr,onEnd,onInterim){
   if(!SRC){ onErr("unsupported"); onEnd&&onEnd(); return; }
   try{
-    if(hasTTS) speechSynthesis.cancel();
+    stopTTS();
     const r=new SRC(); r.lang="en-US"; r.interimResults=true; r.maxAlternatives=5; r.continuous=false;
     let done=false, last="", silT=null;
     const give=alts=>{ if(done) return; done=true; clearTimeout(silT); micState="ok"; onRes(alts); };
@@ -1680,7 +1705,7 @@ function startPlacement(){
 
 /* ================= LESSON RUNNER ================= */
 function startSession(o){ L=Object.assign({i:0,first:0,firstOk:0,xp:0,mist:[],finished:false,requeue:true,log:true},o); L.steps=o.steps.slice(); render(); window.scrollTo(0,0); }
-function quitLesson(){ if(hasTTS) speechSynthesis.cancel(); cancelListening(); L=null; render(); window.scrollTo(0,0); }
+function quitLesson(){ stopTTS(); cancelListening(); L=null; render(); window.scrollTo(0,0); }
 function renderLesson(){
   const head=h("header",{class:"lhead"},h("div",{class:"wrap"},
     h("button",{class:"x",type:"button","aria-label":"Zatvori",onclick:quitLesson},svg(IC.x)),
@@ -1726,7 +1751,7 @@ function onChecked(st,res,action,aw){
 }
 const PRAISE=["Tačno!","Odlično!","Bravo!","Super!","Tako je!"];
 function pickPraise(){ return PRAISE[Math.floor(Math.random()*PRAISE.length)]; }
-function advance(){ if(hasTTS) speechSynthesis.cancel(); cancelListening(); L.i++; if((L.stopEarly&&L.stopEarly())||L.i>=L.steps.length){ finishSession(); return; } render(); window.scrollTo(0,0); }
+function advance(){ stopTTS(); cancelListening(); L.i++; if((L.stopEarly&&L.stopEarly())||L.i>=L.steps.length){ finishSession(); return; } render(); window.scrollTo(0,0); }
 function finishSession(){ L.finished=true; const acc=L.first?L.firstOk/L.first:1; L.acc=acc; L.result=(L.onDone&&L.onDone(acc))||{title:"Završeno"}; if(L.result.passed!==false){ L.xp+=10; addXP(10); } save(); render(); window.scrollTo(0,0); }
 function renderFinish(w){
   const r=L.result, acc=Math.round(L.acc*100);
@@ -1988,6 +2013,8 @@ function viewStats(w){
   w.append(h("section",{class:"card"},h("div",{class:"eyebrow"},"Podešavanja"),
     h("div",{class:"setrow"},h("span",null,"Dnevni cilj (XP)"),goalSeg),
     h("div",{class:"setrow"},h("span",null,"Brzina izgovora"),rateSeg),
+    h("div",{class:"setrow"},h("span",null,"Zvuk"),h("button",{class:"btn small ghost",type:"button",onclick:()=>say("Hello! Can you hear me?")},svg(IC.spk)," Proveri zvuk")),
+    IS_IOS?h("p",{class:"note",style:"margin:0 0 6px"},"Ako se ne čuje: na iPhone-u isključi tihi režim (prekidač na boku, ne sme da se vidi narandžasto) i pojačaj zvuk dugmetom sa strane."):null,
     micSeg?h("div",{class:"setrow"},h("span",null,"Prepoznavanje govora"),micSeg):null,
     micSeg?h("p",{class:"note",style:"margin:0 0 6px"},"AI sluša snimak i tačnije prepoznaje izgovor sa akcentom (treba internet). „Telefon“ koristi prepoznavanje ugrađeno u telefon."):null,
     h("div",{class:"setrow"},h("span",null,"Mikrofon"),h("div",{class:"row"},micBtn,micOut)),
